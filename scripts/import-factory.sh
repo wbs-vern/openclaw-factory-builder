@@ -48,6 +48,28 @@
 #   FACTORY_IMPORT_MAP_LEGACY  1 (default) = copy legacy factory/ to foreman/ when
 #                              foreman/ is absent. 0 = leave factory/ as-is and refuse
 #                              if that is the only coordinator dir.
+#   FACTORY_IMPORT_SKIP_CODE   1 = do not clone the product repo.
+#   FACTORY_IMPORT_CODE_ONLY   1 = only clone the product repo for a factory
+#                              that is already imported. No workspace copy.
+#   FACTORY_GITHUB             owner/repo override. Otherwise the repo is read
+#                              from the foreman seed marker.
+#   FACTORY_IMPORT_CODE_OWNER  Source owner. Default: rpgrimm.
+#                              Clones https://github.com/<owner>/<project>.git
+#                              using ~/.config/openclaw/github_token.
+#                              Ignored when FACTORY_GITHUB is set.
+#   FACTORY_IMPORT_PUSH_OWNER  Where the checkout is published. Default: wbs-vern.
+#                              Creates https://github.com/<owner>/<project>.git
+#                              (private) and pushes with the gateway's GitHub
+#                              login (gh account wbs-vern). The github_token
+#                              file is not used for this push.
+#   FACTORY_IMPORT_SKIP_PUSH   1 = clone only. Do not create or push.
+#                              Remotes never contain a token.
+#   FACTORY_BASE_DIR           Where clones go. Default: ~/code/dev/<repo-name>.
+#   FACTORY_CODE_DIR           Exact checkout path, if you do not want the default.
+#
+# Staging SSH can read ~/.openclaw only. It cannot see ~/code on the other
+# machine. The product checkout is cloned from the GitHub repo recorded on
+# the factory (github_repository in the seed marker).
 #
 # After a real import, restart the gateway yourself:
 #   openclaw gateway restart
@@ -121,8 +143,28 @@ if [[ $# -eq 1 ]]; then
   export FACTORY_PROJECT
 fi
 
+# Defaults for the ready-to-go code path. An explicit empty value disables it.
+if [[ -z "${FACTORY_IMPORT_CODE_OWNER+x}" ]]; then
+  FACTORY_IMPORT_CODE_OWNER=rpgrimm
+fi
+if [[ -z "${FACTORY_IMPORT_PUSH_OWNER+x}" ]]; then
+  FACTORY_IMPORT_PUSH_OWNER=wbs-vern
+fi
+export FACTORY_IMPORT_CODE_OWNER FACTORY_IMPORT_PUSH_OWNER
+
 # Project name alone pulls from the staging VM. A local SRC never does.
-if [[ -z "$src" && -z "$ssh_target" && -n "${FACTORY_PROJECT:-}" ]]; then
+# Code-only mode does not pull workspaces.
+code_only="${FACTORY_IMPORT_CODE_ONLY:-0}"
+skip_code="${FACTORY_IMPORT_SKIP_CODE:-0}"
+case "$code_only" in
+0 | 1) ;;
+*) echo "ERROR: FACTORY_IMPORT_CODE_ONLY must be 0 or 1." >&2; exit 2 ;;
+esac
+case "$skip_code" in
+0 | 1) ;;
+*) echo "ERROR: FACTORY_IMPORT_SKIP_CODE must be 0 or 1." >&2; exit 2 ;;
+esac
+if [[ "$code_only" != "1" && -z "$src" && -z "$ssh_target" && -n "${FACTORY_PROJECT:-}" ]]; then
   ssh_target="$staging_host"
 fi
 
@@ -352,6 +394,276 @@ PY
     fi
   done
 }
+
+normalize_github_repo() {
+  local value="$1"
+  value="${value%/}"
+  value="${value%.git}"
+  value="${value#https://github.com/}"
+  value="${value#http://github.com/}"
+  value="${value#github.com/}"
+  value="${value#git@github.com:}"
+  value="${value#ssh://git@github.com/}"
+  if [[ ! "$value" =~ ^[^/[:space:]]+/[^/[:space:]]+$ ]]; then
+    echo "ERROR: Invalid GitHub repository: $1" >&2
+    return 1
+  fi
+  printf '%s\n' "$value"
+}
+
+repo_from_marker_dir() {
+  local dir="$1"
+  local marker found=""
+  for marker in "$dir/.foreman-seeded" "$dir/.factory-coordinator-seeded"; do
+    [[ -f "$marker" ]] || continue
+    found="$(grep -E '^github_repository=.+' "$marker" | head -n 1 | cut -d= -f2- || true)"
+    if [[ -n "$found" ]]; then
+      printf '%s\n' "$found"
+      return 0
+    fi
+  done
+  return 0
+}
+
+load_github_token() {
+  local token_file="$HOME/.config/openclaw/github_token"
+  if [[ ! -r "$token_file" ]]; then
+    echo "ERROR: GitHub token file is not readable:" >&2
+    echo "  $token_file" >&2
+    return 1
+  fi
+  tr -d '\r\n' < "$token_file"
+}
+
+point_factory_at_repo() {
+  local project="$1"
+  local dest_repo="$2"
+  local dir="" marker tools
+  if [[ -d "$HOME/.openclaw/workspaces/$project/foreman" ]]; then
+    dir="$HOME/.openclaw/workspaces/$project/foreman"
+  elif [[ -d "$HOME/.openclaw/workspaces/$project/factory" ]]; then
+    dir="$HOME/.openclaw/workspaces/$project/factory"
+  else
+    return 0
+  fi
+  for marker in "$dir/.foreman-seeded" "$dir/.factory-coordinator-seeded"; do
+    [[ -f "$marker" ]] || continue
+    MARKER="$marker" DEST_REPO="$dest_repo" python3 - <<'PY'
+import os
+from pathlib import Path
+path = Path(os.environ["MARKER"])
+repo = os.environ["DEST_REPO"]
+lines = path.read_text().splitlines()
+out = []
+seen = False
+for line in lines:
+    if line.startswith("github_repository="):
+        out.append(f"github_repository={repo}")
+        seen = True
+    else:
+        out.append(line)
+if not seen:
+    out.append(f"github_repository={repo}")
+text = "\n".join(out)
+if path.read_text().endswith("\n"):
+    text += "\n"
+path.write_text(text)
+PY
+    echo "Factory GitHub repository is now $dest_repo"
+  done
+  tools="$dir/TOOLS.md"
+  if [[ -f "$tools" ]]; then
+    TOOLS="$tools" DEST_REPO="$dest_repo" python3 - <<'PY'
+import os
+from pathlib import Path
+path = Path(os.environ["TOOLS"])
+repo = os.environ["DEST_REPO"]
+text = path.read_text()
+old = "Configured GitHub repository:\n\n`"
+start = text.find(old)
+if start == -1:
+    raise SystemExit(0)
+start += len(old)
+end = text.find("`", start)
+if end == -1:
+    raise SystemExit(0)
+text = text[:start] + repo + text[end:]
+path.write_text(text)
+PY
+  fi
+}
+
+publish_codebase() {
+  local dest="$1"
+  local source_repo="$2"
+  local push_owner="${FACTORY_IMPORT_PUSH_OWNER:-}"
+  local skip_push="${FACTORY_IMPORT_SKIP_PUSH:-0}"
+  local dest_repo origin source_url dest_url
+
+  if [[ "$skip_push" == "1" || -z "$push_owner" ]]; then
+    echo "SKIP: push to a new GitHub (FACTORY_IMPORT_SKIP_PUSH or no push owner)"
+    return 0
+  fi
+  if [[ -z "${FACTORY_PROJECT:-}" ]]; then
+    echo "ERROR: publishing requires a project name." >&2
+    return 1
+  fi
+  if [[ ! "$push_owner" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}$ ]]; then
+    echo "ERROR: Invalid FACTORY_IMPORT_PUSH_OWNER: $push_owner" >&2
+    return 1
+  fi
+
+  dest_repo="${push_owner}/${FACTORY_PROJECT}"
+  source_url="https://github.com/${source_repo}.git"
+  dest_url="https://github.com/${dest_repo}.git"
+  echo "Publish: $dest_url"
+  echo "         using the gateway GitHub login (not github_token)"
+
+  if [[ "$dry_run" == "1" ]]; then
+    echo "WOULD create $dest_repo if missing, push HEAD, and set origin to that repo."
+    return 0
+  fi
+
+  require gh
+  require git
+
+  origin="$(git -C "$dest" remote get-url origin 2>/dev/null || true)"
+  if [[ "$origin" == *"$dest_repo"* ]]; then
+    :
+  elif [[ -n "$origin" ]]; then
+    if git -C "$dest" remote get-url upstream >/dev/null 2>&1; then
+      git -C "$dest" remote set-url upstream "$source_url"
+    else
+      git -C "$dest" remote rename origin upstream
+      git -C "$dest" remote set-url upstream "$source_url"
+    fi
+    git -C "$dest" remote add origin "$dest_url"
+  else
+    git -C "$dest" remote add origin "$dest_url"
+  fi
+  git -C "$dest" remote set-url origin "$dest_url"
+
+  # Gateway gh login (wbs-vern) is used only when GH_TOKEN is unset.
+  # github_token forces the rpgrimm account and must not create this repo.
+  if ! env -u GH_TOKEN -u GITHUB_TOKEN gh repo view "$dest_repo" >/dev/null 2>&1; then
+    env -u GH_TOKEN -u GITHUB_TOKEN \
+      gh repo create "$dest_repo" --private --disable-wiki
+  fi
+
+  env -u GH_TOKEN -u GITHUB_TOKEN \
+    git -C "$dest" push -u origin HEAD
+
+  if git -C "$dest" remote get-url origin | grep -q '@'; then
+    echo "ERROR: origin remote contains credentials." >&2
+    return 1
+  fi
+  point_factory_at_repo "$FACTORY_PROJECT" "$dest_repo"
+  echo "Ready: origin is $dest_url"
+}
+
+import_codebase() {
+  local marker_dir="$1"
+  local raw="" repo name base dest origin token_file
+
+  if [[ "$skip_code" == "1" ]]; then
+    echo "SKIP: codebase clone (FACTORY_IMPORT_SKIP_CODE=1)"
+    return 0
+  fi
+
+  raw="${FACTORY_GITHUB:-}"
+  if [[ -z "$raw" && -n "${FACTORY_IMPORT_CODE_OWNER:-}" ]]; then
+    if [[ -z "${FACTORY_PROJECT:-}" ]]; then
+      echo "ERROR: FACTORY_IMPORT_CODE_OWNER requires a project name." >&2
+      return 1
+    fi
+    if [[ ! "$FACTORY_IMPORT_CODE_OWNER" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}$ ]]; then
+      echo "ERROR: Invalid FACTORY_IMPORT_CODE_OWNER: $FACTORY_IMPORT_CODE_OWNER" >&2
+      return 1
+    fi
+    raw="${FACTORY_IMPORT_CODE_OWNER}/${FACTORY_PROJECT}"
+  fi
+  if [[ -z "$raw" ]]; then
+    raw="$(repo_from_marker_dir "$marker_dir")"
+  fi
+  if [[ -z "$raw" ]]; then
+    echo "NOTE: no GitHub repository recorded. Codebase not cloned."
+    echo "      Set FACTORY_IMPORT_CODE_OWNER=rpgrimm to clone rpgrimm/<project>."
+    echo "      Staging SSH can read ~/.openclaw only, not ~/code on the other machine."
+    return 0
+  fi
+
+  repo="$(normalize_github_repo "$raw")"
+  name="${repo##*/}"
+  base="${FACTORY_BASE_DIR:-$HOME/code/dev}"
+  dest="${FACTORY_CODE_DIR:-$base/$name}"
+
+  echo "Codebase: $repo"
+  echo "Checkout: $dest"
+
+  if [[ -d "$dest/.git" ]]; then
+    origin="$(git -C "$dest" remote get-url origin 2>/dev/null || true)"
+    if [[ "$origin" == *"$repo"* || "$origin" == *"${FACTORY_IMPORT_PUSH_OWNER}/${FACTORY_PROJECT}"* ]]; then
+      echo "REUSE: codebase already cloned"
+      publish_codebase "$dest" "$repo"
+      return 0
+    fi
+    echo "ERROR: $dest is a git checkout for a different remote." >&2
+    echo "  origin: ${origin:-none}" >&2
+    echo "  wanted: $repo" >&2
+    return 1
+  fi
+  if [[ -e "$dest" ]]; then
+    echo "ERROR: $dest exists and is not a git checkout." >&2
+    return 1
+  fi
+  if [[ "$dry_run" == "1" ]]; then
+    echo "WOULD clone https://github.com/${repo}.git"
+    publish_codebase "$dest" "$repo"
+    return 0
+  fi
+
+  require gh
+  require git
+  token_file="$HOME/.config/openclaw/github_token"
+  if [[ ! -r "$token_file" ]]; then
+    echo "ERROR: GitHub token file is not readable:" >&2
+    echo "  $token_file" >&2
+    return 1
+  fi
+
+  mkdir -p "$(dirname "$dest")"
+  # gh uses the token for this command only. The saved remote is rewritten
+  # immediately so the token cannot land in .git/config.
+  GH_TOKEN="$(tr -d '\r\n' < "$token_file")" \
+    gh repo clone "$repo" "$dest"
+  git -C "$dest" remote set-url origin "https://github.com/${repo}.git"
+  if git -C "$dest" remote get-url origin | grep -q '@'; then
+    echo "ERROR: clone remote still contains credentials. Refusing to leave it." >&2
+    return 1
+  fi
+  echo "Cloned codebase: $dest"
+  publish_codebase "$dest" "$repo"
+}
+
+if [[ "$code_only" == "1" ]]; then
+  if [[ -z "${FACTORY_PROJECT:-}" ]]; then
+    echo "ERROR: FACTORY_IMPORT_CODE_ONLY requires a project name." >&2
+    exit 2
+  fi
+  project="$FACTORY_PROJECT"
+  if [[ -d "$HOME/.openclaw/workspaces/$project/foreman" ]]; then
+    import_codebase "$HOME/.openclaw/workspaces/$project/foreman"
+  elif [[ -d "$HOME/.openclaw/workspaces/$project/factory" ]]; then
+    import_codebase "$HOME/.openclaw/workspaces/$project/factory"
+  elif [[ -n "${FACTORY_GITHUB:-}" || -n "${FACTORY_IMPORT_CODE_OWNER:-}" ]]; then
+    import_codebase "/does-not-exist"
+  else
+    echo "ERROR: no imported foreman workspace for $project, and no GitHub repo was given." >&2
+    echo "Set FACTORY_GITHUB or FACTORY_IMPORT_CODE_OWNER." >&2
+    exit 1
+  fi
+  exit 0
+fi
 
 if [[ -n "$ssh_target" && -n "$src" ]]; then
   echo "ERROR: Set FACTORY_IMPORT_SRC or FACTORY_IMPORT_SSH, not both." >&2
@@ -673,6 +985,9 @@ elif [[ -n "$src_agents" && -f "$src_agents" ]]; then
 else
   echo "WARNING: no foreman AGENTS.md in source. Role block not added." >&2
 fi
+
+echo
+import_codebase "$marker_dir"
 
 echo
 if [[ "$dry_run" == "1" ]]; then

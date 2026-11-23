@@ -35,6 +35,7 @@ Import copies role workspaces and registers agents on this host. It does **not**
 10. Set `subagents.allowAgents` to the worker roles that were actually present (including triage).
 11. Append the foreman role block only when `AGENTS.md` has no `SOFTWARE FACTORY` section.
 12. Rewrite `github_token_file`, `project`, and `agent` in seed markers to this host. Do not rewrite other workspace files. Do not reseed.
+13. Clone `rpgrimm/<project>` into `~/code/dev/<repo>` using `~/.config/openclaw/github_token`. Then create a private `wbs-vern/<project>` and push with the gateway GitHub login (`wbs-vern`), not that token. Local `origin` is `wbs-vern/<project>`; `rpgrimm/<project>` is `upstream`. The seed marker's `github_repository` is updated. Skip the push with `FACTORY_IMPORT_SKIP_PUSH=1`. Skip both with `FACTORY_IMPORT_SKIP_CODE=1`. `FACTORY_IMPORT_CODE_ONLY=1` does this for a factory already on this host. Remotes never contain a token.
 
 A dry run writes nothing to the destination and registers nothing. An SSH dry run still downloads the workspace into a temp dir so the layout can be checked, then deletes that temp dir.
 
