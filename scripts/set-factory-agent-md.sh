@@ -4,7 +4,11 @@
 # Writes into the foreman workspace:
 #   ~/.openclaw/workspaces/<project>/foreman/AGENTS.md
 #
-# Skips if the project SOFTWARE FACTORY header already exists.
+# Also installs skills/email-owner into the shared managed skills directory
+# so every agent on this host, including later foremen, can email the owner.
+#
+# Skips the AGENTS.md append if the project SOFTWARE FACTORY header already exists.
+# The shared skill install still runs.
 #
 # Requires:
 #   FACTORY_PROJECT
@@ -14,6 +18,23 @@
 #   FACTORY_PROJECT=my-project ./set-factory-agent-md.sh
 #
 set -euo pipefail
+
+script_dir="$(
+  cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1
+  pwd
+)"
+skill_src="$(cd -- "$script_dir/../skills/email-owner" && pwd)"
+
+if [[ ! -f "$skill_src/SKILL.md" ]]; then
+  echo "ERROR: Missing email-owner skill:" >&2
+  echo "  $skill_src/SKILL.md" >&2
+  exit 2
+fi
+
+# Shared managed skill. Every agent on this host can see it, including
+# foremen created later. Refresh the installed copy from this repo.
+echo "Installing shared email-owner skill."
+openclaw skills install "$skill_src" --global --force
 
 if [[ -z "${FACTORY_PROJECT:-}" ]]; then
   echo "ERROR: FACTORY_PROJECT is not set." >&2
@@ -69,6 +90,9 @@ Your responsibilities are:
   architecture, content, and backlog creation.
 - Do not publish, deploy, spend money, contact customers, or change production
   systems without explicit owner approval.
+- You may email the owner with the email-owner skill. Read credentials from
+  ~/.config/smt2go/smtp. Never print or copy the password.
+- Do not email anyone except the owner unless they explicitly name that recipient.
 - Do not have any agents do cron jobs or act without prompting unless explicitly told to do so
 
 Your specialized agents are:
