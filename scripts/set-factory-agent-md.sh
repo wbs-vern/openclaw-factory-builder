@@ -4,8 +4,9 @@
 # Writes into the foreman workspace:
 #   ~/.openclaw/workspaces/<project>/foreman/AGENTS.md
 #
-# Also installs skills/email-owner into the shared managed skills directory
-# so every agent on this host, including later foremen, can email the owner.
+# Also installs skills/email-owner and skills/busybar-status into the shared
+# managed skills directory so every agent on this host, including later
+# foremen, can email the owner and post a BUSY Bar milestone.
 #
 # Skips the AGENTS.md append if the project SOFTWARE FACTORY header already exists.
 # The shared skill install still runs.
@@ -23,18 +24,23 @@ script_dir="$(
   cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1
   pwd
 )"
-skill_src="$(cd -- "$script_dir/../skills/email-owner" && pwd)"
+install_shared_skill() {
+  local name="$1"
+  local skill_src
+  skill_src="$(cd -- "$script_dir/../skills/$name" && pwd)"
+  if [[ ! -f "$skill_src/SKILL.md" ]]; then
+    echo "ERROR: Missing $name skill:" >&2
+    echo "  $skill_src/SKILL.md" >&2
+    exit 2
+  fi
+  # Shared managed skill. Every agent on this host can see it, including
+  # foremen created later. Refresh the installed copy from this repo.
+  echo "Installing shared $name skill."
+  openclaw skills install "$skill_src" --global --force
+}
 
-if [[ ! -f "$skill_src/SKILL.md" ]]; then
-  echo "ERROR: Missing email-owner skill:" >&2
-  echo "  $skill_src/SKILL.md" >&2
-  exit 2
-fi
-
-# Shared managed skill. Every agent on this host can see it, including
-# foremen created later. Refresh the installed copy from this repo.
-echo "Installing shared email-owner skill."
-openclaw skills install "$skill_src" --global --force
+install_shared_skill email-owner
+install_shared_skill busybar-status
 
 if [[ -z "${FACTORY_PROJECT:-}" ]]; then
   echo "ERROR: FACTORY_PROJECT is not set." >&2
@@ -93,6 +99,11 @@ Your responsibilities are:
 - You may email the owner with the email-owner skill. Read credentials from
   ~/.config/smt2go/smtp. Never print or copy the password.
 - Do not email anyone except the owner unless they explicitly name that recipient.
+- When a mini milestone is reached, such as code ready to test, update the
+  BUSY Bar with the busybar-status skill. This is on by default. Do not wait
+  to be asked. Pass your short name and a few words for what is ready.
+- The busybar-status script reads ~/.config/busybar/api. Never print or copy
+  the token. Do not start a firmware update.
 - Do not have any agents do cron jobs or act without prompting unless explicitly told to do so
 
 Your specialized agents are:

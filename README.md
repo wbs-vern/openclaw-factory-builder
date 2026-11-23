@@ -126,7 +126,7 @@ git clone git@github.com-wbs:<login>/my-project.git
 | `run-factory-setup.sh` | Orchestrates full setup pipeline |
 | `make-factory.sh` | Create/reuse agents: foreman, spec, implement, verify, ship |
 | `set-identities.sh` | Names, themes, emoji |
-| `set-factory-agent-md.sh` | Append foreman role block to `AGENTS.md` (skips if present) |
+| `set-factory-agent-md.sh` | Append foreman role block to `AGENTS.md` (skips if present). Installs the shared email-owner and busybar-status skills. New foremen post a BUSY Bar milestone by default. |
 | `configure_delegation.sh` | Allow foreman to spawn workers (`subagents.allowAgents`) |
 | `start-factory.sh` | Bind GitHub into `TOOLS.md`, seed foreman once, optional TUI |
 | `pause-all-factories.sh` | Emergency stand-down message to every project foreman (legacy `*-factory` too) |
