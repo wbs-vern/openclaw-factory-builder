@@ -65,6 +65,37 @@ _factory_host_env_load() {
   fi
 
   export PATH
+
+  # Use the OpenClaw managed GitHub connection (tools.github), not
+  # ~/.config/openclaw/github_token. gh prefers GH_TOKEN, so clear it.
+  local config_file profile_id profile_dir
+  config_file="${OPENCLAW_CONFIG_PATH:-$HOME/.openclaw/openclaw.json}"
+  if [[ -f "$config_file" ]]; then
+    profile_id="$(
+      CONFIG_FILE="$config_file" python3 - <<'PY'
+import json, os
+from pathlib import Path
+
+path = Path(os.environ["CONFIG_FILE"])
+try:
+    cfg = json.loads(path.read_text())
+except Exception:
+    raise SystemExit(0)
+github = (cfg.get("tools") or {}).get("github") or {}
+profile_id = github.get("profileId") or ""
+if isinstance(profile_id, str) and profile_id.strip():
+    print(profile_id.strip())
+PY
+    )"
+    profile_dir="$HOME/.openclaw/credentials/github/system/$profile_id"
+    if [[ -n "$profile_id" && -f "$profile_dir/hosts.yml" ]]; then
+      export GH_CONFIG_DIR="$profile_dir"
+      export GH_HOST="${GH_HOST:-github.com}"
+      unset GH_TOKEN
+      unset GITHUB_TOKEN
+    fi
+  fi
+
   FACTORY_HOST_ENV_LOADED=1
 }
 

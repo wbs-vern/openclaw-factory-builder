@@ -86,38 +86,17 @@ check_command python3 "$([[ "${FACTORY_AUDIT_REQUIRE_PYTHON:-0}" == "1" ]] && ec
   "Install python3. new-factory uses it to update factory-env.sh."
 
 echo
-echo "GitHub token"
-github_token_file="${FACTORY_GITHUB_TOKEN_FILE:-$HOME/.config/openclaw/github_token}"
-if [[ ! -f "$github_token_file" ]]; then
-  bad "GitHub token file is missing: $github_token_file"
-  echo "        Create that file with a GitHub token, chmod 600. Do not commit it." >&2
-elif [[ ! -r "$github_token_file" ]]; then
-  bad "GitHub token file is not readable: $github_token_file"
-elif [[ ! -s "$github_token_file" ]]; then
-  bad "GitHub token file is empty: $github_token_file"
+echo "GitHub"
+gh_login="$(mktemp)"
+gh_err="$(mktemp)"
+if command -v gh >/dev/null 2>&1 &&
+  gh api user --jq .login >"$gh_login" 2>"$gh_err"; then
+  ok "OpenClaw GitHub account: $(tr -d '\r\n' <"$gh_login")"
 else
-  ok "GitHub token file is present (value not shown)"
-  token_permissions="$(stat -c '%a' "$github_token_file" 2>/dev/null || true)"
-  case "$token_permissions" in
-    600 | 400) ok "GitHub token file mode is $token_permissions" ;;
-    "") note "Could not read GitHub token file mode." ;;
-    *)
-      note "GitHub token file mode is $token_permissions. Prefer: chmod 600 $github_token_file"
-      ;;
-  esac
-
-  if command -v gh >/dev/null 2>&1; then
-    gh_login="$(mktemp)"
-    gh_err="$(mktemp)"
-    if GH_TOKEN="$(tr -d '\r\n' <"$github_token_file")" GH_HOST=github.com \
-      gh api user --jq .login >"$gh_login" 2>"$gh_err"; then
-      ok "GitHub token accepted for $(tr -d '\r\n' <"$gh_login")"
-    else
-      bad "GitHub token was not accepted by api.github.com. Check the token in $github_token_file (it is not printed here)."
-    fi
-    rm -f "$gh_login" "$gh_err"
-  fi
+  bad "OpenClaw GitHub connection is not usable by gh."
+  echo "        Reconnect it in OpenClaw Settings, GitHub, For the system." >&2
 fi
+rm -f "$gh_login" "$gh_err"
 
 echo
 echo "Gateway token"
