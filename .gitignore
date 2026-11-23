@@ -16,3 +16,7 @@ factory-env.sh
 # Editor / OS
 .idea/
 .vscode/
+
+# Python
+__pycache__/
+*.pyc
