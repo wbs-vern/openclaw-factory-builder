@@ -8,10 +8,12 @@
 #   FACTORY_GITHUB=<owner/repo or URL>   attach a GitHub repo (verified via gh)
 #   FACTORY_IDEA='...'                   initial product idea (inline)
 #   FACTORY_IDEA_FILE=/path/to/idea.txt  initial product idea (file)
+#   FACTORY_FIRST_STEP='...'             one task the foreman runs after the README
 #   FACTORY_OPEN_TUI=0|1                 open interactive TUI after seed (default: 1)
 #   FACTORY_RESEED_COORDINATOR=0|1       force re-send of init prompt (default: 0)
 #   FACTORY_GITHUB_REQUIRE_WRITE=0|1     require WRITE/MAINTAIN/ADMIN (default: 0)
 #   FACTORY_SEED_TIMEOUT=<seconds>       seed timeout (default: 180)
+#   FACTORY_KICKOFF_TIMEOUT=<seconds>    README and first-step timeout (default: 1800)
 #   FACTORY_START_INTERVIEW=auto|0|1     start interview in TUI when pending (default: auto)
 #                                       use 1 to force a new interview
 #
@@ -77,8 +79,15 @@ fi
 
 export FACTORY_IDEA
 
+FACTORY_FIRST_STEP="${FACTORY_FIRST_STEP:-}"
+if [[ -z "${FACTORY_FIRST_STEP//[[:space:]]/}" ]]; then
+  FACTORY_FIRST_STEP=""
+fi
+export FACTORY_FIRST_STEP
+
 foreman_workspace="$HOME/.openclaw/workspaces/$FACTORY_PROJECT/foreman"
 starting_idea_file="$foreman_workspace/STARTING_IDEA.md"
+first_step_file="$foreman_workspace/FIRST_STEP.md"
 
 # Persist the starting idea into the coordinator workspace when provided.
 if [[ -n "$FACTORY_IDEA" ]]; then
@@ -101,17 +110,32 @@ $FACTORY_IDEA
 ## Factory instruction
 
 Treat this as the initial product concept, not as an immutable specification.
+Do not paste it unchanged into the README. Write the README from it.
 
-Interview the owner to understand the current state, goals, constraints, and
-what already exists. Refine this concept into a product plan and prioritized
-backlog before implementation begins.
-
-Do not create code, publish anything, push changes, or otherwise take externally
-visible actions until explicitly instructed.
+Pushing that README is already approved. A first step in FIRST_STEP.md is also
+an explicit instruction. Anything else still needs the owner's approval.
 EOF
 
   echo "Starting idea saved:"
   echo "  $starting_idea_file"
+fi
+
+if [[ -n "$FACTORY_FIRST_STEP" ]]; then
+  if [[ ! -d "$foreman_workspace" ]]; then
+    echo "ERROR: Foreman workspace does not exist yet:" >&2
+    echo "  $foreman_workspace" >&2
+    echo "Run make-factory.sh first (creates the foreman workspace)." >&2
+    exit 2
+  fi
+
+  cat >"$first_step_file" <<EOF
+# First step
+
+$FACTORY_FIRST_STEP
+EOF
+
+  echo "First step saved:"
+  echo "  $first_step_file"
 fi
 
 #
@@ -141,6 +165,7 @@ FACTORY_OPEN_TUI="${FACTORY_OPEN_TUI:-1}"
 FACTORY_RESEED_COORDINATOR="${FACTORY_RESEED_FOREMAN:-${FACTORY_RESEED_COORDINATOR:-0}}"
 FACTORY_GITHUB_REQUIRE_WRITE="${FACTORY_GITHUB_REQUIRE_WRITE:-0}"
 FACTORY_SEED_TIMEOUT="${FACTORY_SEED_TIMEOUT:-180}"
+FACTORY_KICKOFF_TIMEOUT="${FACTORY_KICKOFF_TIMEOUT:-1800}"
 FACTORY_START_INTERVIEW="${FACTORY_START_INTERVIEW:-auto}"
 
 case "$FACTORY_OPEN_TUI" in
@@ -157,6 +182,10 @@ auto | 0 | 1) ;;
 esac
 if [[ ! "$FACTORY_SEED_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
   echo "ERROR: FACTORY_SEED_TIMEOUT must be a positive number of seconds." >&2
+  exit 2
+fi
+if [[ ! "$FACTORY_KICKOFF_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: FACTORY_KICKOFF_TIMEOUT must be a positive number of seconds." >&2
   exit 2
 fi
 
@@ -330,6 +359,84 @@ check_github_access() {
   fi
 }
 
+github_permission_rank() {
+  case "$1" in
+  ADMIN) printf '5\n' ;;
+  MAINTAIN) printf '4\n' ;;
+  WRITE) printf '3\n' ;;
+  TRIAGE) printf '2\n' ;;
+  READ) printf '1\n' ;;
+  *) printf '0\n' ;;
+  esac
+}
+
+github_viewer_permission() {
+  local repository="$1"
+  gh repo view "$repository" --json viewerPermission --jq '.viewerPermission // empty' 2>/dev/null || true
+}
+
+# Prefer the GitHub login that can actually access the product repository.
+# The token file remains the fallback for older factories. Never print the token.
+choose_github_auth() {
+  local repository="${1:-}"
+  local file_token ambient_perm file_perm cleared_perm
+  local ambient_rank file_rank cleared_rank
+
+  file_token="$(
+    tr -d '\r\n' <"$github_token_file"
+  )"
+  if [[ -z "$file_token" ]]; then
+    echo "ERROR: GitHub token file is empty:" >&2
+    echo "  $github_token_file" >&2
+    exit 2
+  fi
+
+  export GH_HOST=github.com
+
+  if [[ -z "$repository" ]]; then
+    export GH_TOKEN="$file_token"
+    return 0
+  fi
+
+  ambient_perm="$(github_viewer_permission "$repository")"
+  ambient_rank="$(github_permission_rank "$ambient_perm")"
+
+  file_perm="$(
+    GH_TOKEN="$file_token" GH_HOST=github.com \
+      github_viewer_permission "$repository"
+  )"
+  file_rank="$(github_permission_rank "$file_perm")"
+
+  cleared_perm=""
+  cleared_rank=0
+  if [[ -n "${GH_TOKEN:-}" ]]; then
+    cleared_perm="$(
+      env -u GH_TOKEN GH_HOST=github.com \
+        gh repo view "$repository" --json viewerPermission --jq '.viewerPermission // empty' 2>/dev/null || true
+    )"
+    cleared_rank="$(github_permission_rank "$cleared_perm")"
+  fi
+
+  if (( file_rank > ambient_rank && file_rank >= cleared_rank )); then
+    export GH_TOKEN="$file_token"
+    echo "Using GitHub token file for $repository (permission: ${file_perm:-none})."
+    return 0
+  fi
+
+  if (( cleared_rank > ambient_rank && cleared_rank >= file_rank )); then
+    unset GH_TOKEN
+    echo "Using logged-in GitHub account for $repository (permission: ${cleared_perm:-none})."
+    return 0
+  fi
+
+  if (( ambient_rank > 0 )); then
+    echo "Using logged-in GitHub account for $repository (permission: ${ambient_perm:-none})."
+    return 0
+  fi
+
+  export GH_TOKEN="$file_token"
+}
+
 #
 # Validate local requirements
 #
@@ -370,17 +477,6 @@ if [[ ! -r "$github_token_file" ]]; then
   exit 2
 fi
 
-GH_TOKEN="$(
-  tr -d '\r\n' <"$github_token_file"
-)"
-
-if [[ -z "$GH_TOKEN" ]]; then
-  echo "ERROR: GitHub token file is empty:" >&2
-  echo "  $github_token_file" >&2
-  exit 2
-fi
-
-export GH_TOKEN
 export GH_HOST=github.com
 
 token_permissions="$(
@@ -416,7 +512,10 @@ if [[ -n "${FACTORY_GITHUB:-}" ]]; then
   export FACTORY_GITHUB
   export GH_REPO
 
+  choose_github_auth "$factory_github_repo"
   check_github_access "$factory_github_repo"
+else
+  choose_github_auth
 fi
 
 #
@@ -439,7 +538,8 @@ Rules:
 - Never place the token inside a Git remote URL.
 - Never copy the token into a repository, specification, task, or report.
 - Read the token only when GitHub authentication is needed.
-- The factory startup script exports the token as \`GH_TOKEN\`.
+- The factory startup script uses the logged-in \`gh\` account when that account can access the configured repository.
+- Otherwise it exports the token file as \`GH_TOKEN\`.
 - Use GitHub CLI or another noninteractive credential mechanism.
 EOF
 )"
@@ -501,8 +601,8 @@ if ! openclaw gateway status >/dev/null 2>&1; then
 fi
 
 #
-# Two separate messages: a short headless readiness probe, and an interactive
-# kickoff delivered only AFTER the TUI connects. Do not run discovery in seed.
+# Two separate messages. The seed is only a readiness check. Startup work,
+# when an idea or first step was given, is the next turn.
 #
 seed_message="$(cat <<EOF
 BOOTSTRAP READINESS CHECK for foreman $foreman_agent.
@@ -516,7 +616,52 @@ Reply with exactly the single word READY and nothing else.
 EOF
 )"
 
-kickoff_message="$(cat <<EOF
+ssh_host="${FACTORY_GIT_SSH_HOST:-github.com-wbs}"
+has_startup_work=0
+if [[ -n "${FACTORY_IDEA//[[:space:]]/}" || -n "$FACTORY_FIRST_STEP" ]]; then
+  has_startup_work=1
+fi
+
+if [[ "$has_startup_work" == "1" ]]; then
+  kickoff_message="$(cat <<EOF
+The factory for $FACTORY_PROJECT is ready. Do this startup work now.
+Do not begin with an interview.
+
+The product idea is in STARTING_IDEA.md when that file exists. It is source
+material, not README text. Write a proper README from it. Do not paste the
+idea in unchanged.
+EOF
+)"
+  if [[ -n "$factory_github_repo" ]]; then
+    kickoff_message+="
+
+The product repository is $factory_github_repo. Replace its placeholder README
+and push that change to the default branch. This README publish is already
+approved. When that is done, show the owner:
+
+git clone git@${ssh_host}:${factory_github_repo}.git"
+  else
+    kickoff_message+="
+
+No GitHub repository is configured. Write the README in the workspace.
+Do not invent a remote."
+  fi
+  if [[ -n "$FACTORY_FIRST_STEP" ]]; then
+    kickoff_message+="
+
+Then do the work in FIRST_STEP.md. That is an explicit owner instruction.
+If it tells you to inspect, commit, or push, do that. That publish is approved.
+When you finish, show how to pull and say you are ready for the next work item."
+  else
+    kickoff_message+="
+
+There is no first step. After the README, say you are ready for the first work item."
+  fi
+  kickoff_message+="
+
+Do not publish anything beyond the README and what the first step asks for."
+else
+  kickoff_message="$(cat <<EOF
 Begin INTERACTIVE product discovery for factory $FACTORY_PROJECT.
 
 Read AGENTS.md, TOOLS.md, IDENTITY.md, USER.md and, if present,
@@ -532,17 +677,17 @@ question tool rejects a payload, repair the payload or ask in plain text.
 Do not implement code or make externally visible changes without approval.
 EOF
 )"
-
-if [[ -n "$factory_github_repo" ]]; then
-  kickoff_message+="
+  if [[ -n "$factory_github_repo" ]]; then
+    kickoff_message+="
 
 The configured repository is $factory_github_repo. GitHub access was checked
 by the startup script. You may inspect it read-only to learn its current state;
 do not push, publish, create releases or change settings without approval."
-else
-  kickoff_message+="
+  else
+    kickoff_message+="
 
 No GitHub repository is configured. Do not guess a remote repository."
+  fi
 fi
 
 #
@@ -628,12 +773,48 @@ if [[ ( ! -f "$seed_marker" && ! -f "$legacy_seed_marker" ) ||
   if [[ -f "$legacy_seed_marker" && "$legacy_seed_marker" != "$seed_marker" ]]; then
     rm -f "$legacy_seed_marker"
   fi
-  # Defer real discovery until a client capable of interactive questions exists.
-  printf 'pending_at=%s\n' "$(date --iso-8601=seconds)" >"$kickoff_pending"
-  rm -f "$kickoff_started"
+  if [[ "$has_startup_work" == "1" ]]; then
+    echo
+    echo "Foreman is writing the README from the idea."
+    if [[ -n "$FACTORY_FIRST_STEP" ]]; then
+      echo "Then it will run the first step."
+    fi
+    echo "This can take a while."
+    echo
 
-  echo
-  echo "Foreman ready. Interactive interview queued for TUI."
+    startup_json="$(mktemp)"
+    if openclaw agent \
+      --agent "$foreman_agent" \
+      --session-key main \
+      --message "$kickoff_message" \
+      --timeout "$FACTORY_KICKOFF_TIMEOUT" \
+      --json >"$startup_json"; then
+      startup_reply="$(jq -r '
+        [ .result.payloads[]?.text,
+          .payloads[]?.text,
+          .result.final?,
+          .final? ]
+        | map(select(type == "string"))
+        | join("\n")
+      ' "$startup_json" 2>/dev/null || true)"
+      echo "Foreman startup work returned."
+      if [[ -n "$startup_reply" ]]; then
+        echo "Reply (truncated): ${startup_reply:0:800}"
+      fi
+      rm -f "$kickoff_pending" "$kickoff_started"
+    else
+      echo "WARNING: Foreman startup work failed." >&2
+      echo "It stays queued for the next TUI launch." >&2
+      printf 'pending_at=%s\n' "$(date --iso-8601=seconds)" >"$kickoff_pending"
+      rm -f "$kickoff_started"
+    fi
+    rm -f "$startup_json"
+  else
+    printf 'pending_at=%s\n' "$(date --iso-8601=seconds)" >"$kickoff_pending"
+    rm -f "$kickoff_started"
+    echo
+    echo "Foreman ready. Interactive interview queued for TUI."
+  fi
   echo "Seed marker: $seed_marker"
 else
   echo "Foreman was already initialized:"
@@ -655,7 +836,7 @@ if [[ "$FACTORY_OPEN_TUI" == "0" ]]; then
   echo
   echo "TUI launch disabled (FACTORY_OPEN_TUI=0)."
   if [[ -f "$kickoff_pending" ]]; then
-    echo "Interactive interview is pending and will start at the next TUI launch."
+    echo "Foreman follow-up is pending and will start at the next TUI launch."
   fi
   echo
   echo "To launch later with pending interview support:"

@@ -5,8 +5,10 @@
 #   ./new-factory.sh [project-name]
 #
 # Environment:
-#   FACTORY_BASE_DIR       where project checkouts live (default: ~/code/dev)
-#   FACTORY_TEMPLATE_REPO  factory-builder git URL
+#   FACTORY_BASE_DIR            where project checkouts live (default: ~/code/dev)
+#   FACTORY_TEMPLATE_REPO       factory-builder git URL
+#   FACTORY_GITHUB_VISIBILITY   private (default) or public
+#   FACTORY_GIT_SSH_HOST        SSH host in the clone command (default: github.com-wbs)
 #
 set -Eeuo pipefail
 
@@ -65,6 +67,135 @@ path.write_text(text)
 PY
 }
 
+# owner/repo, https URL, or git@github.com:owner/repo.git -> owner/repo
+normalize_factory_github() {
+  local value="$1"
+
+  value="${value%/}"
+  value="${value%.git}"
+
+  case "$value" in
+  https://github.com/*) value="${value#https://github.com/}" ;;
+  http://github.com/*) value="${value#http://github.com/}" ;;
+  github.com/*) value="${value#github.com/}" ;;
+  git@*:*)
+    value="${value#*@}"
+    value="${value#*:}"
+    ;;
+  ssh://git@*/*)
+    value="${value#ssh://git@*/}"
+    ;;
+  esac
+
+  if [[ ! "$value" =~ ^[^/[:space:]]+/[^/[:space:]]+$ ]]; then
+    echo "ERROR: Invalid GitHub repository: $1" >&2
+    exit 2
+  fi
+
+  printf '%s\n' "$value"
+}
+
+print_clone_instructions() {
+  local repo="$1"
+  local ssh_host="${FACTORY_GIT_SSH_HOST:-github.com-wbs}"
+
+  echo
+  echo "------------------------------------------------------------"
+  echo "GitHub repository"
+  echo "------------------------------------------------------------"
+  echo "  https://github.com/${repo}"
+  echo
+  echo "Clone:"
+  echo "  git clone git@${ssh_host}:${repo}.git"
+  echo "------------------------------------------------------------"
+  echo
+}
+
+# Create owner/<project> with a README containing the idea.
+# Sets github_repo. Reuses an existing repository without changing it.
+create_product_github() {
+  local project="$1"
+  local idea="$2"
+  local visibility="${FACTORY_GITHUB_VISIBILITY:-private}"
+  local login id email repo work desc_file
+  local -a visibility_flag
+
+  case "$visibility" in
+  private) visibility_flag=(--private) ;;
+  public) visibility_flag=(--public) ;;
+  *)
+    echo "ERROR: FACTORY_GITHUB_VISIBILITY must be private or public." >&2
+    exit 2
+    ;;
+  esac
+
+  if ! command -v gh >/dev/null 2>&1; then
+    echo "ERROR: gh is required to create the GitHub repository." >&2
+    exit 1
+  fi
+
+  if ! login="$(gh api user --jq .login 2>/dev/null)"; then
+    echo "ERROR: gh cannot use the OpenClaw GitHub connection." >&2
+    echo "Reconnect it in OpenClaw Settings, GitHub, For the system." >&2
+    exit 1
+  fi
+  id="$(gh api user --jq .id)"
+  if [[ -z "$login" || "$login" == "null" || -z "$id" || "$id" == "null" ]]; then
+    echo "ERROR: Could not resolve the OpenClaw GitHub account." >&2
+    exit 1
+  fi
+  echo "GitHub account: $login"
+
+  repo="${login}/${project}"
+  github_repo="$repo"
+
+  if gh repo view "$repo" --json nameWithOwner >/dev/null 2>&1; then
+    echo "GitHub repository already exists: $repo"
+    echo "Leaving it unchanged."
+    return 0
+  fi
+
+  echo "Creating ${visibility} GitHub repository: $repo"
+
+  work="$(mktemp -d)"
+  desc_file="$work/description.txt"
+  email="${id}+${login}@users.noreply.github.com"
+
+  (
+    trap 'rm -rf "$work"' EXIT
+    PROJECT="$project" IDEA="$idea" README_PATH="$work/README.md" DESC_PATH="$desc_file" python3 <<'PY'
+import os
+from pathlib import Path
+
+project = os.environ["PROJECT"].strip()
+idea = os.environ["IDEA"].strip()
+Path(os.environ["README_PATH"]).write_text(
+    f"# {project}\n\n"
+    "Placeholder. The foreman replaces this with a README written from the product idea.\n",
+    encoding="utf-8",
+)
+
+line = next((part.strip() for part in idea.splitlines() if part.strip()), project)
+line = " ".join(line.split())
+if len(line) > 350:
+    line = line[:347].rstrip() + "..."
+Path(os.environ["DESC_PATH"]).write_text(line + "\n", encoding="utf-8")
+PY
+
+    git -C "$work" init -b main
+    git -C "$work" add README.md
+    git -C "$work" -c user.name="$login" -c user.email="$email" commit -m "Add placeholder README"
+
+    GH_PROMPT_DISABLED=1 GIT_TERMINAL_PROMPT=0 \
+      gh repo create "$project" \
+      "${visibility_flag[@]}" \
+      --source="$work" \
+      --remote=origin \
+      --push \
+      --description "$(tr -d '\n' <"$desc_file")"
+  )
+}
+
 ###############################################################################
 # This part runs INSIDE tmux
 ###############################################################################
@@ -97,6 +228,7 @@ if [[ "${1:-}" == "--inside" ]]; then
 export FACTORY_PROJECT=""
 export FACTORY_GITHUB=""
 export FACTORY_IDEA=""
+export FACTORY_FIRST_STEP=""
 EOF
     chmod +x factory-env.sh
   fi
@@ -105,16 +237,6 @@ EOF
   # shellcheck disable=SC1091
   source ./factory-env.sh
   set +a
-
-  existing_github="${FACTORY_GITHUB:-}"
-
-  echo
-  if [[ -n "$existing_github" ]]; then
-    read -r -p "GitHub URL [$existing_github]: " github_url
-    github_url="${github_url:-$existing_github}"
-  else
-    read -r -p "GitHub URL: " github_url
-  fi
 
   existing_idea="${FACTORY_IDEA:-}"
 
@@ -152,6 +274,7 @@ EOF
     idea_file="$(mktemp)"
     echo
     echo "Opening Vim for the factory idea..."
+    echo "What the product is. Not a task. The foreman writes the README from this."
     echo "Save and quit with :wq"
     echo
     vim "$idea_file"
@@ -159,9 +282,71 @@ EOF
     rm -f "$idea_file"
   fi
 
+  existing_step="${FACTORY_FIRST_STEP:-}"
+
+  if [[ -n "${existing_step//[[:space:]]/}" ]]; then
+    echo
+    echo "Existing first step:"
+    echo "------------------------------------------------------------"
+    printf '%s\n' "$existing_step"
+    echo "------------------------------------------------------------"
+
+    read -r -p "Reuse existing first step? [Y/n]: " reuse_step
+
+    case "$reuse_step" in
+      "" | [Yy] | [Yy][Ee][Ss])
+        first_step="$existing_step"
+        echo "Reusing existing first step."
+        ;;
+      [Nn] | [Nn][Oo])
+        step_file="$(mktemp)"
+        printf '%s\n' "$existing_step" >"$step_file"
+        echo
+        echo "Opening Vim to edit the first step..."
+        echo "One task for the foreman. Leave empty to skip. Save and quit with :wq"
+        echo
+        vim "$step_file"
+        first_step="$(cat "$step_file")"
+        rm -f "$step_file"
+        ;;
+      *)
+        echo "Unrecognized response; reusing existing first step."
+        first_step="$existing_step"
+        ;;
+    esac
+  else
+    step_file="$(mktemp)"
+    echo
+    echo "Opening Vim for the first step..."
+    echo "One task for the foreman. Not the README. Leave empty to skip."
+    echo "Save and quit with :wq"
+    echo
+    vim "$step_file"
+    first_step="$(cat "$step_file")"
+    rm -f "$step_file"
+  fi
+
+  if [[ -z "${first_step//[[:space:]]/}" ]]; then
+    first_step=""
+  fi
+
+  existing_github="${FACTORY_GITHUB:-}"
+  github_repo=""
+
+  echo
+  if [[ -n "$existing_github" ]]; then
+    github_repo="$(normalize_factory_github "$existing_github")"
+    echo "Using existing GitHub repository: $github_repo"
+  else
+    create_product_github "$project" "$idea"
+    github_repo="${github_repo:?GitHub repository was not created}"
+  fi
+  print_clone_instructions "$github_repo"
+
   set_env_var factory-env.sh FACTORY_PROJECT "$project"
-  set_env_var factory-env.sh FACTORY_GITHUB "$github_url"
+  set_env_var factory-env.sh FACTORY_GITHUB "$github_repo"
   set_env_var factory-env.sh FACTORY_IDEA "$idea"
+  set_env_var factory-env.sh FACTORY_FIRST_STEP "$first_step"
 
   echo
   echo "------------------------------------------------------------"
@@ -169,14 +354,24 @@ EOF
   echo "------------------------------------------------------------"
   grep -E '^export FACTORY_(PROJECT|GITHUB)=' factory-env.sh || true
   echo "FACTORY_IDEA is set (not printed; it can be long)."
+  if [[ -n "$first_step" ]]; then
+    echo "FACTORY_FIRST_STEP is set (not printed)."
+  else
+    echo "FACTORY_FIRST_STEP is empty."
+  fi
+  echo "The foreman writes the README from the idea after setup."
   echo "------------------------------------------------------------"
   echo
 
   read -r -p "Press Enter to run ./run-factory-setup.sh ..."
 
+  set -a
   # shellcheck disable=SC1091
   source ./factory-env.sh
-  ./run-factory-setup.sh
+  set +a
+  # Setup scripts come from this factory-builder checkout, not the
+  # template clone, so the OpenClaw GitHub connection is the one used.
+  bash "$script_dir/run-factory-setup.sh"
 
   echo
   echo "Factory setup finished."
@@ -216,8 +411,13 @@ session="factory-builder-${project}"
 mkdir -p "$BASE_DIR"
 
 if tmux has-session -t "$session" 2>/dev/null; then
-  echo "Attaching to existing tmux session: $session"
-  exec tmux attach-session -t "$session"
+  if tmux list-panes -t "$session" -F '#{pane_dead}' | grep -qx 1; then
+    echo "Replacing dead tmux session: $session"
+    tmux kill-session -t "$session"
+  else
+    echo "Attaching to existing tmux session: $session"
+    exec tmux attach-session -t "$session"
+  fi
 fi
 
 echo
