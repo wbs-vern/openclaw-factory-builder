@@ -68,23 +68,22 @@ FACTORY_OPEN_TUI=0 FACTORY_GITHUB=owner/repo FACTORY_IDEA='...' ./start-factory.
 | Variable | Required | Meaning |
 |----------|----------|---------|
 | `FACTORY_PROJECT` | yes | Project id (workspace + agent prefix) |
-| `FACTORY_GITHUB` | no | `owner/repo` or GitHub URL; verified with `gh` |
-| `FACTORY_IDEA` | no | Starting product idea (inline) |
+| `FACTORY_GITHUB` | no | `owner/repo` or GitHub URL; verified with `gh`. `new-factory` sets this by creating the repo. |
+| `FACTORY_IDEA` | no | Starting product idea (inline). Source material for the README, not the README itself. |
 | `FACTORY_IDEA_FILE` | no | Starting idea from a file (not both with `FACTORY_IDEA`) |
+| `FACTORY_FIRST_STEP` | no | One task the foreman runs after writing the README. Empty skips it. |
 | `FACTORY_OPEN_TUI` | no | `1` open TUI after seed (default for `start-factory.sh`); `0` skip. **`run-factory-setup.sh` defaults this to `0`.** |
 | `FACTORY_RESEED_COORDINATOR` | no | `1` force re-send init prompt (`FACTORY_RESEED_FOREMAN` also accepted) |
 | `FACTORY_GITHUB_REQUIRE_WRITE` | no | `1` require WRITE/MAINTAIN/ADMIN |
-| `FACTORY_SEED_TIMEOUT` | no | Seconds for seed `openclaw agent` call (default `1800`) |
+| `FACTORY_GITHUB_VISIBILITY` | no | `private` (default) or `public`. Used by `new-factory` when it creates the product repo. |
+| `FACTORY_SEED_TIMEOUT` | no | Seconds for the readiness check (default `180`) |
+| `FACTORY_KICKOFF_TIMEOUT` | no | Seconds for the README and first-step turn (default `1800`) |
 
-### GitHub token
+### GitHub account
 
-Scripts read:
+`new-factory` creates the product repository with the OpenClaw managed GitHub connection (`tools.github` in OpenClaw settings), not `~/.config/openclaw/github_token`. That is the account that owns the new repo. Reconnect it under Settings → GitHub → For the system if `gh` cannot see it.
 
-```text
-~/.config/openclaw/github_token
-```
-
-into `GH_TOKEN`. They never print or commit the token. Prefer `chmod 600` on that file.
+The old token file is only a fallback when the managed connection cannot access an older repository. Scripts never print or commit tokens.
 
 ---
 
@@ -104,10 +103,25 @@ new-factory my-project
 
 It audits the host before opening tmux. Checkouts go in `~/code/dev` unless `FACTORY_BASE_DIR` is set.
 
+After the project name, Vim asks for two things:
+
+- **Idea.** What the product is. This is not copied into the README.
+- **First step.** One task for the foreman. Leave it empty to skip.
+
+`new-factory` creates a private product repository on the logged-in `gh` account (`FACTORY_GITHUB_VISIBILITY=public` for a public one) with a placeholder README. It does not ask for a GitHub URL. An existing repository, or a `FACTORY_GITHUB` value already in `factory-env.sh`, is left unchanged.
+
+After the readiness check, the foreman writes the real README from the idea, pushes it, and then runs the first step if there is one.
+
+It then prints clone instructions:
+
+```bash
+git clone git@github.com-wbs:<login>/my-project.git
+```
+
 | Script | Purpose |
 |--------|---------|
 | `audit-factory-host.sh` | Check PATH, GitHub token, gateway token, and that the gateway is installed and running. `run-factory-setup.sh` and `new-factory.sh` run this first. |
-| `new-factory.sh` | Interactive launcher: audit, tmux, clone, idea prompt, then `run-factory-setup.sh`. Link it from `~/bin/new-factory`. |
+| `new-factory.sh` | Interactive launcher: audit, tmux, idea prompt, first-step prompt, create the product GitHub repo with a placeholder README, print the clone command, then `run-factory-setup.sh`. Link it from `~/bin/new-factory`. |
 | `scripts/lib/host-env.sh` | Shared PATH/nvm setup sourced by the scripts. Not run directly. |
 | `run-factory-setup.sh` | Orchestrates full setup pipeline |
 | `make-factory.sh` | Create/reuse agents: foreman, spec, implement, verify, ship |
@@ -177,7 +191,13 @@ Product code still lives in **your product git repo** (often attached via `FACTO
 
 Use this when the factory already exists on another machine. From this host, a project name is enough: the script pulls `openclawvm-staging:workspaces/<project>` (read-only rrsync rooted at `~/.openclaw`) into a temp dir, imports it, and deletes the temp dir.
 
-Workspaces only. Chats, agent sqlite, tokens, virtualenvs (`.venv`, `venv`), and the other host's `openclaw.json` stay behind. Agents are registered here with paths on this machine. An existing agent that already points somewhere else is not retargeted.
+Role workspaces are copied. Chats, agent sqlite, tokens, virtualenvs (`.venv`, `venv`), and the other host's `openclaw.json` stay behind. Agents are registered here with paths on this machine. An existing agent that already points somewhere else is not retargeted.
+
+The product codebase is cloned into `~/code/dev/<repo>`. The clone uses the token in `~/.config/openclaw/github_token` (one line, mode `600`, never committed). Staging SSH cannot read `~/code` on the other machine.
+
+By default the import clones `https://github.com/rpgrimm/<project>.git` with `~/.config/openclaw/github_token`, then creates a private `https://github.com/wbs-vern/<project>.git` and pushes to it with the gateway's GitHub login (`wbs-vern`). The local `origin` is the `wbs-vern` repo. `rpgrimm/<project>` stays as `upstream`. The factory seed marker is updated to `wbs-vern/<project>`.
+
+`FACTORY_IMPORT_SKIP_PUSH=1` clones only. `FACTORY_IMPORT_SKIP_CODE=1` skips both. If the factory is already imported, `FACTORY_IMPORT_CODE_ONLY=1` does the clone and push and does not touch the workspaces.
 
 ```bash
 # Preview, then import from the staging VM. Nothing is copied by hand.
@@ -201,6 +221,13 @@ FACTORY_IMPORT_SRC=/path/to/my-project \
 | `FACTORY_IMPORT_DRY_RUN` | `0` | `1` print the plan only. The download still uses a temp dir, then deletes it. |
 | `FACTORY_IMPORT_FORCE` | `0` | `1` allow merging into an existing destination, and allow importing `openclaw-factory-builder` itself. Never retargets an agent. |
 | `FACTORY_IMPORT_MAP_LEGACY` | `1` | Copy legacy `factory/` to `foreman/` when `foreman/` is absent. |
+| `FACTORY_IMPORT_SKIP_CODE` | `0` | `1` do not clone the product repo. |
+| `FACTORY_IMPORT_CODE_ONLY` | `0` | `1` only clone the product repo for a factory already imported here. |
+| `FACTORY_BASE_DIR` | `~/code/dev` | Parent directory for the product clone. |
+| `FACTORY_GITHUB` |  | `owner/repo` source override. Wins over `FACTORY_IMPORT_CODE_OWNER`. |
+| `FACTORY_IMPORT_CODE_OWNER` | `rpgrimm` | Clone `https://github.com/<owner>/<project>.git` with `github_token`. |
+| `FACTORY_IMPORT_PUSH_OWNER` | `wbs-vern` | Create and push `https://github.com/<owner>/<project>.git` with the gateway GitHub login. |
+| `FACTORY_IMPORT_SKIP_PUSH` | `0` | `1` clone only. Do not create or push. |
 
 Details: [`docs/issues/FM-0103-import-factory.md`](docs/issues/FM-0103-import-factory.md).
 
