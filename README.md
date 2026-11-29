@@ -101,7 +101,7 @@ ln -sfn "$(pwd)/new-factory.sh" "$HOME/bin/new-factory"
 new-factory my-project
 ```
 
-It audits the host before opening tmux. Checkouts go in `~/code/dev` unless `FACTORY_BASE_DIR` is set.
+Run it from a normal shell, not from inside tmux. It refuses a nested session, then audits the host before opening its own. Checkouts go in `~/code/dev` unless `FACTORY_BASE_DIR` is set.
 
 After the project name, Vim asks for two things:
 

@@ -387,6 +387,14 @@ fi
 # OUTER invocation
 ###############################################################################
 
+# The session this script opens must not be nested. --inside is the child
+# that already runs inside that session, and it returns before this point.
+if [[ -n "${TMUX:-}" ]]; then
+  echo "Already inside tmux." >&2
+  echo "Detach this session first (Ctrl-b d), then run new-factory from a normal shell." >&2
+  exit 1
+fi
+
 run_audit
 
 project="${1:-}"
