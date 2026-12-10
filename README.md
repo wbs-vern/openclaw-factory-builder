@@ -103,7 +103,7 @@ new-factory my-project
 
 Run it from a normal shell, not from inside tmux. It refuses a nested session, then audits the host before opening its own. Checkouts go in `~/code/dev` unless `FACTORY_BASE_DIR` is set.
 
-After the project name, Vim asks for two things:
+After the project name, Vim asks for two things. Each buffer starts with a `#` line naming it. That line is a label, not part of what you write, and it is dropped on save.
 
 - **Idea.** What the product is. This is not copied into the README.
 - **First step.** One task for the foreman. Leave it empty to skip.

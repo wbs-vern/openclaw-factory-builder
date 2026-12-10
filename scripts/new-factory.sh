@@ -196,6 +196,53 @@ PY
   )
 }
 
+idea_vim_header='# Factory idea. What the product is. Not a task. The foreman writes the README from this. Describe below.'
+step_vim_header='# First step. One task for the foreman. Not the README. Leave the rest empty to skip. Describe below.'
+
+write_labeled_vim_file() {
+  local file="$1"
+  local header="$2"
+  local body="${3-}"
+
+  {
+    printf '%s\n\n' "$header"
+    if [[ -n "$body" ]]; then
+      printf '%s\n' "$body"
+    fi
+  } >"$file"
+}
+
+# Drop the label line (and the blank line under it) so it is not stored.
+read_labeled_vim_file() {
+  local file="$1"
+  local header="$2"
+  local first=""
+
+  IFS= read -r first <"$file" || true
+  if [[ "$first" == "$header" ]]; then
+    tail -n +2 "$file" | awk 'NR == 1 && NF == 0 { next } { print }'
+  else
+    cat "$file"
+  fi
+}
+
+edit_labeled_vim() {
+  local file="$1"
+  local header="$2"
+  local body="${3-}"
+
+  write_labeled_vim_file "$file" "$header" "$body"
+  # Callers capture this function with $(...). That pipe is not a terminal,
+  # and Vim exits with "Output is not to a terminal". Attach Vim to the
+  # controlling terminal. The idea text stays on stdout for the caller.
+  if ! : </dev/tty >/dev/tty 2>/dev/tty; then
+    echo "ERROR: Vim needs a terminal. Run new-factory from a normal shell, not a pipe." >&2
+    return 1
+  fi
+  vim +3 "$file" </dev/tty >/dev/tty 2>/dev/tty
+  read_labeled_vim_file "$file" "$header"
+}
+
 ###############################################################################
 # This part runs INSIDE tmux
 ###############################################################################
@@ -256,13 +303,11 @@ EOF
         ;;
       [Nn] | [Nn][Oo])
         idea_file="$(mktemp)"
-        printf '%s\n' "$existing_idea" >"$idea_file"
         echo
         echo "Opening Vim to edit the factory idea..."
         echo "Save and quit with :wq"
         echo
-        vim "$idea_file"
-        idea="$(cat "$idea_file")"
+        idea="$(edit_labeled_vim "$idea_file" "$idea_vim_header" "$existing_idea")"
         rm -f "$idea_file"
         ;;
       *)
@@ -277,8 +322,7 @@ EOF
     echo "What the product is. Not a task. The foreman writes the README from this."
     echo "Save and quit with :wq"
     echo
-    vim "$idea_file"
-    idea="$(cat "$idea_file")"
+    idea="$(edit_labeled_vim "$idea_file" "$idea_vim_header")"
     rm -f "$idea_file"
   fi
 
@@ -300,13 +344,11 @@ EOF
         ;;
       [Nn] | [Nn][Oo])
         step_file="$(mktemp)"
-        printf '%s\n' "$existing_step" >"$step_file"
         echo
         echo "Opening Vim to edit the first step..."
         echo "One task for the foreman. Leave empty to skip. Save and quit with :wq"
         echo
-        vim "$step_file"
-        first_step="$(cat "$step_file")"
+        first_step="$(edit_labeled_vim "$step_file" "$step_vim_header" "$existing_step")"
         rm -f "$step_file"
         ;;
       *)
@@ -321,8 +363,7 @@ EOF
     echo "One task for the foreman. Not the README. Leave empty to skip."
     echo "Save and quit with :wq"
     echo
-    vim "$step_file"
-    first_step="$(cat "$step_file")"
+    first_step="$(edit_labeled_vim "$step_file" "$step_vim_header")"
     rm -f "$step_file"
   fi
 
